@@ -17,6 +17,8 @@ GARDE=5
 URL=https://www.movies-calendar.com
 # Nightly refresh builds the live commit here, whatever branch the main clone is on
 WORKTREE=$HOME/src/movies-calendar-refresh
+# Details of every movie ever pre-rendered, so their pages stay pre-rendered (scripts/build-static.mjs)
+export MOVIES_CACHE=${MOVIES_CACHE:-$HOME/.cache/movies-calendar/movies.json}
 
 cd "$(dirname "$0")/.."
 umask 002
