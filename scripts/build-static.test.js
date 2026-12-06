@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
-  collectSite, escapeHtml, monthRange, monthsAround, prerenderFiles, renderPage, sitemapPaths, sitemapXml,
+  collectSite, escapeHtml, monthRange, monthsAround, prerenderFiles, readCache, renderPage, sitemapPaths, sitemapXml,
+  trimMovie, updateCache, writeCache,
 } from './build-static.mjs';
 import { MOVIE, mockTmdb } from '../src/test/fixtures';
 
@@ -130,6 +134,115 @@ describe('pre-rendu', () => {
     expect(files['home.html']).toContain('<a href="/movie/1/ete-indien">Été Indien</a> (2026)');
     expect(files['mois/2026-09.html']).toContain('<link rel="canonical" href="https://www.movies-calendar.com/?mois=2026-09">');
     expect(Object.keys(files).filter((file) => file.startsWith('mois/'))).toHaveLength(19);
-    expect(Object.keys(files).filter((file) => file.startsWith('movie/'))).toHaveLength(2);
+    expect(Object.keys(files).filter((file) => file.startsWith('movie/'))).toHaveLength(4);
+    expect(files['movie/550.html']).toBe(fightClub);
+  });
+});
+
+describe('cache des fiches deja pre-rendues', () => {
+  const OLD = { id: 77, title: 'Sorti du top', overview: 'Encore indexable.', release_date: '2026-09-04' };
+  const cached = (fetchedAt, movie) => ({ fetchedAt, movie });
+
+  it('garde une fiche sortie du top 20, dans le sitemap et pre-rendue', async () => {
+    mockSite();
+    const site = await collectSite({ apiKey: 'k', today: TODAY, delay: 0 });
+    const { cache, retained } = await updateCache({
+      apiKey: 'k', site, today: TODAY, refresh: 0, cache: { 77: cached('2026-10-10', trimMovie(OLD)) },
+    });
+    site.retained = retained;
+
+    expect(retained.map((movie) => movie.id)).toEqual([77]);
+    expect(sitemapPaths(site)).toContain('/movie/77/sorti-du-top');
+    const files = prerenderFiles(TEMPLATE, site);
+    expect(files['movie/77/sorti-du-top.html']).toContain('<link rel="canonical" href="https://www.movies-calendar.com/movie/77/sorti-du-top">');
+    // Month pages keep their top list only
+    expect(files['mois/2026-09.html']).not.toContain('Sorti du top');
+    // Today's movies are cached with today's details
+    expect(cache[550]).toMatchObject({ fetchedAt: '2026-10-10', movie: { title: 'Fight Club' } });
+    expect(cache[550].movie.credits.crew).toEqual([
+      { name: 'David Fincher', job: 'Director' }, { name: 'Jim Uhls', job: 'Screenplay' },
+    ]);
+  });
+
+  it('pre-rend en noindex, hors sitemap, une fiche en cache sans synopsis', async () => {
+    const site = { current: '2026-10', months: [] };
+    const { retained } = await updateCache({
+      apiKey: 'k', site, today: TODAY, refresh: 0, cache: { 9: cached('2026-10-01', trimMovie({ id: 9, title: 'Muet', overview: '' })) },
+    });
+    site.retained = retained;
+
+    expect(sitemapPaths(site)).not.toContain('/movie/9/muet');
+    const html = prerenderFiles(TEMPLATE, site)['movie/9/muet.html'];
+    expect(html).toContain('<meta name="robots" content="noindex">');
+    expect(html).toContain('<link rel="canonical" href="https://www.movies-calendar.com/movie/9/muet">');
+    expect(html).not.toContain('Synopsis');
+  });
+
+  it('rafraichit les plus anciennes et celles jamais chargees, et retire celles disparues de TMDB', async () => {
+    const fetchSpy = mockTmdb({
+      'movie/10': { id: 10, title: 'Seed', overview: 'Chargee.' },
+      'movie/11': { id: 11, title: 'Vieille', overview: 'Mise a jour.' },
+    });
+    const site = { months: [] };
+    const { cache, retained } = await updateCache({
+      apiKey: 'k', site, today: TODAY, refresh: 2,
+      cache: {
+        10: { fetchedAt: null },
+        11: cached('2026-01-01', { id: 11, title: 'Vieille', overview: 'Avant.' }),
+        12: cached('2026-02-01', { id: 12, title: 'Supprimee', overview: 'x' }),
+        13: cached('2026-03-01', { id: 13, title: 'Pas encore', overview: 'x' }),
+        14: cached('2026-09-01', { id: 14, title: 'Recente', overview: 'Pas rechargee.' }),
+      },
+    });
+
+    // The seed + the 2 oldest (11, and 12 gone from TMDB); 13 waits its turn
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+    expect(cache[10].movie.overview).toBe('Chargee.');
+    expect(cache[11]).toMatchObject({ fetchedAt: '2026-10-10', movie: { overview: 'Mise a jour.' } });
+    expect(cache[12]).toBeUndefined();
+    expect(cache[13].fetchedAt).toBe('2026-03-01');
+    expect(cache[14].fetchedAt).toBe('2026-09-01');
+    expect(retained.map((movie) => movie.id).sort()).toEqual([10, 11, 13, 14]);
+  });
+
+  it('garde une fiche en cache si TMDB est en erreur', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 500 }));
+    const warn = vi.fn();
+    const { cache, retained } = await updateCache({
+      apiKey: 'k', site: { months: [] }, today: TODAY, warn,
+      cache: { 11: cached('2026-01-01', { id: 11, title: 'Vieille', overview: 'Avant.' }), 10: { fetchedAt: null } },
+    });
+
+    expect(cache[11].fetchedAt).toBe('2026-01-01');
+    expect(cache[10]).toEqual({ fetchedAt: null });
+    expect(retained.map((movie) => movie.id)).toEqual([11]);
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/cached movie 11: .*HTTP 500/));
+  });
+
+  it('pre-rend un film du top depuis le cache si son detail echoue', async () => {
+    mockTmdb({ 'discover/movie': discover, 'movie/550': MOVIE });
+    const site = await collectSite({ apiKey: 'k', today: TODAY, delay: 0, warn: vi.fn() });
+    await updateCache({
+      apiKey: 'k', site, today: TODAY, cache: { 1: cached('2026-10-01', trimMovie({ ...DISCOVER[0], credits: { cast: [], crew: [] } })) },
+    });
+
+    expect(Object.keys(prerenderFiles(TEMPLATE, site))).toContain('movie/1/ete-indien.html');
+  });
+
+  it('lit et ecrit le fichier, et ignore un fichier illisible', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'mc-cache-'));
+    try {
+      const file = join(dir, 'sub', 'movies.json');
+      expect(readCache(file)).toEqual({});
+      writeCache(file, { 1: { fetchedAt: null } });
+      expect(readCache(file)).toEqual({ 1: { fetchedAt: null } });
+
+      const warn = vi.fn();
+      writeFileSync(file, '{"movies":');
+      expect(readCache(file, warn)).toEqual({});
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/unreadable cache/));
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
   });
 });

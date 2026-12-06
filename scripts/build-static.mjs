@@ -3,7 +3,15 @@
 // serves instead of the bare SPA shell (so crawlers see distinct pages).
 // Never fails the build: without TMDB, only the month pages are listed and
 // nothing is pre-rendered, Apache then falls back to build/index.html.
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+//
+// Movies drop in and out of their month's top 20 as TMDB popularity moves.
+// Once pre-rendered, a movie page must stay so (otherwise Google gets the bare
+// shell again and groups it with other shells as duplicates): with
+// MOVIES_CACHE set, the details of every pre-rendered movie are kept in that
+// JSON file and re-rendered each build, the oldest ones refreshed from TMDB.
+// A cached movie without a synopsis is pre-rendered noindex, out of the sitemap,
+// as the app shows it.
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
@@ -16,6 +24,8 @@ const DELAY_MS = 250;
 const CONCURRENCY = 4;
 const CAST_COUNT = 12;
 const WRITER_JOBS = ['Screenplay', 'Writer', 'Story'];
+// Cached movies re-fetched per build, oldest first (plus the never fetched ones)
+const CACHE_REFRESH = 40;
 
 const pad = (n) => String(n).padStart(2, '0');
 
@@ -40,7 +50,9 @@ export function monthRange(month) {
 async function tmdb(apiKey, path, params = {}) {
   const query = new URLSearchParams({ api_key: apiKey, language: 'fr', ...params });
   const response = await fetch(`https://api.themoviedb.org/3/${path}?${query}`);
-  if (!response.ok) throw new Error(`TMDB ${path} : HTTP ${response.status}`);
+  if (!response.ok) {
+    throw Object.assign(new Error(`TMDB ${path} : HTTP ${response.status}`), { status: response.status });
+  }
   return response.json();
 }
 
@@ -67,6 +79,78 @@ async function mapLimit(items, limit, fn) {
   };
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
   return results;
+}
+
+// Only what the pre-render needs, to keep the cache small
+export function trimMovie(movie) {
+  const { id, title, original_title, overview, release_date, poster_path, genres } = movie;
+  return {
+    id, title, original_title, overview, release_date, poster_path,
+    genres: (genres || []).map(({ name }) => ({ name })),
+    releases: { countries: (movie.releases?.countries || []).filter((country) => country.iso_3166_1 === 'FR') },
+    credits: {
+      cast: (movie.credits?.cast || []).slice(0, CAST_COUNT).map(({ name, character }) => ({ name, character })),
+      crew: (movie.credits?.crew || []).filter((person) => person.job === 'Director' || WRITER_JOBS.includes(person.job))
+        .map(({ name, job }) => ({ name, job })),
+    },
+  };
+}
+
+// cache: { [id]: { fetchedAt: 'YYYY-MM-DD' | null, movie: trimmed details | undefined } }
+// Returns the new cache and the cached movies to pre-render beyond the months' ones.
+export async function updateCache({ apiKey, cache, site, today, refresh = CACHE_REFRESH, warn = console.warn }) {
+  const day = today.toISOString().slice(0, 10);
+  const next = { ...cache };
+  const listed = new Set();
+  for (const entry of site.months) {
+    entry.movies = entry.movies.map((movie) => {
+      listed.add(String(movie.id));
+      if (movie.detailed) {
+        next[movie.id] = { fetchedAt: day, movie: trimMovie(movie) };
+        return movie;
+      }
+      // Details failed today: the cached ones still render the page
+      const cached = cache[movie.id]?.movie;
+      return cached ? { ...cached, detailed: true } : movie;
+    });
+  }
+
+  const others = Object.keys(next).filter((id) => !listed.has(id));
+  const stale = others
+    .filter((id) => next[id].fetchedAt)
+    .sort((a, b) => next[a].fetchedAt.localeCompare(next[b].fetchedAt))
+    .slice(0, refresh);
+  const toFetch = [...others.filter((id) => !next[id].fetchedAt), ...stale];
+  await mapLimit(toFetch, CONCURRENCY, async (id) => {
+    try {
+      next[id] = { fetchedAt: day, movie: trimMovie(await fetchMovie(apiKey, id)) };
+    } catch (error) {
+      // Gone from TMDB: the page would show "film introuvable" anyway
+      if (error.status === 404) delete next[id];
+      else warn(`static: cached movie ${id}: ${error.message}`);
+    }
+  });
+
+  const retained = Object.keys(next)
+    .filter((id) => !listed.has(id) && next[id].movie)
+    .map((id) => ({ ...next[id].movie, detailed: true }));
+  return { cache: next, retained };
+}
+
+export function readCache(file, warn = console.warn) {
+  if (!file || !existsSync(file)) return {};
+  try {
+    return JSON.parse(readFileSync(file, 'utf8')).movies || {};
+  } catch (error) {
+    warn(`static: unreadable cache ${file}: ${error.message}`);
+    return {};
+  }
+}
+
+export function writeCache(file, movies) {
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(`${file}.tmp`, `${JSON.stringify({ version: 1, movies })}\n`);
+  renameSync(`${file}.tmp`, file);
 }
 
 // Months around today with their indexable movies, in TMDB's popularity order.
@@ -110,9 +194,10 @@ export async function collectSite({ apiKey, today = new Date(), delay = DELAY_MS
   return { current, months, complete: true };
 }
 
-export function sitemapPaths({ current, months }) {
+export function sitemapPaths({ current, months, retained = [] }) {
   const paths = ['/', ...months.filter(({ month }) => month !== current).map(({ month }) => `/?mois=${month}`)];
-  const moviePaths = new Set(months.flatMap(({ movies }) => movies.map(moviePath)));
+  const movies = [...months.flatMap((entry) => entry.movies), ...retained.filter(isIndexable)];
+  const moviePaths = new Set(movies.map(moviePath));
   return [...paths, ...moviePaths];
 }
 
@@ -136,18 +221,19 @@ export const escapeHtml = (text) => String(text ?? '')
 const frenchDate = (date) => (date ? date.split('-').reverse().join('/') : null);
 
 // Same tags as src/lib/page_meta.js, so the app updates them instead of adding new ones
-export function renderPage(template, { title, description, path, image, type = 'website' }, body) {
+export function renderPage(template, { title, description, path, image, type = 'website', noindex = false }, body) {
   const pageTitle = escapeHtml(fullTitle(title));
   const text = escapeHtml(description || DEFAULT_DESCRIPTION);
   const url = escapeHtml(`${SITE_URL}${path}`);
   const head = [
+    noindex && '<meta name="robots" content="noindex">',
     `<link rel="canonical" href="${url}">`,
     `<meta property="og:title" content="${pageTitle}">`,
     `<meta property="og:description" content="${text}">`,
     `<meta property="og:url" content="${url}">`,
     `<meta property="og:type" content="${escapeHtml(type)}">`,
     `<meta property="og:image" content="${escapeHtml(image || `${SITE_URL}/logo-big.png`)}">`,
-  ].map((tag) => `    ${tag}\n`).join('');
+  ].filter(Boolean).map((tag) => `    ${tag}\n`).join('');
 
   const replacements = [
     [/<title>[^<]*<\/title>/, `<title>${pageTitle}</title>`],
@@ -185,7 +271,7 @@ export function movieBody(movie, current) {
   if (movie.original_title && movie.original_title !== movie.title) {
     parts.push(`<p>Titre original : ${escapeHtml(movie.original_title)}</p>`);
   }
-  parts.push('<h2>Synopsis</h2>', `<p>${escapeHtml(movie.overview)}</p>`);
+  if (isIndexable(movie)) parts.push('<h2>Synopsis</h2>', `<p>${escapeHtml(movie.overview)}</p>`);
   if (directors.length) parts.push('<h2>Réalisation</h2>', `<p>${escapeHtml(directors.join(', '))}</p>`);
   if (writers.length) parts.push('<h2>Scénario</h2>', `<p>${escapeHtml(writers.join(', '))}</p>`);
   if (cast.length) {
@@ -208,15 +294,20 @@ export function monthBody(month, movies, current) {
 }
 
 // { relative file path: html } for every page to pre-render
-export function prerenderFiles(template, { current, months }) {
+export function prerenderFiles(template, { current, months, retained = [] }) {
   const files = {};
   for (const { month, movies } of months) {
     const html = renderPage(template, monthMeta(month, current), monthBody(month, movies, current));
     files[`mois/${month}.html`] = html;
     if (month === current) files['home.html'] = html;
-    for (const movie of movies.filter((m) => m.detailed)) {
-      files[`${moviePath(movie).slice(1)}.html`] = renderPage(template, movieMeta(movie), movieBody(movie, current));
-    }
+  }
+  const movies = [...months.flatMap((entry) => entry.movies), ...retained].filter((movie) => movie.detailed);
+  for (const movie of movies) {
+    const html = renderPage(template, movieMeta(movie), movieBody(movie, current));
+    files[`${moviePath(movie).slice(1)}.html`] = html;
+    // Served by Apache for any other slug of this id (old slug format, renamed
+    // movie): same page, whose canonical points to the current slug
+    files[`movie/${movie.id}.html`] = html;
   }
   return files;
 }
@@ -226,7 +317,15 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   const build = resolve(root, 'build');
   const { loadEnv } = await import('vite');
   const env = loadEnv('production', root, 'REACT_APP_');
-  const site = await collectSite({ apiKey: env.REACT_APP_MOVIEDB_API_KEY });
+  const apiKey = env.REACT_APP_MOVIEDB_API_KEY;
+  const site = await collectSite({ apiKey });
+  const cacheFile = process.env.MOVIES_CACHE;
+  if (cacheFile && site.complete) {
+    const { cache, retained } = await updateCache({ apiKey, cache: readCache(cacheFile), site, today: new Date() });
+    site.retained = retained;
+    writeCache(cacheFile, cache);
+    console.log(`cache: ${Object.keys(cache).length} movies in ${cacheFile}, ${retained.length} kept beyond the top lists`);
+  }
 
   const paths = sitemapPaths(site);
   writeFileSync(resolve(build, 'sitemap.xml'), sitemapXml(paths));
